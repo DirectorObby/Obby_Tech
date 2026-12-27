@@ -33,6 +33,10 @@ import {
   onAuthStateChanged,
 } from './lib/firebase';
 import {
+  fetchProductsFromSupabase,
+  isSupabaseConfigured,
+} from './lib/supabaseClient';
+import {
   deleteNotificationInFirestore,
   fetchBookingsFromFirestore,
   fetchCartFromFirestore,
@@ -369,12 +373,26 @@ export default function App() {
     ];
   };
 
-  // Load Storefront & User-Private Data (Cloud Firestore primary + server API fallback)
+  // Load Storefront & User-Private Data (Supabase live products + Cloud Firestore storefront + server API fallback)
   const loadData = async () => {
     try {
-      const [fsData, prodsData, settingsData, catsData, srvsData, bannersData] = await Promise.all([
+      const [
+        supabaseClientProds,
+        fsData,
+        apiProdsRes,
+        settingsData,
+        catsData,
+        srvsData,
+        bannersData,
+      ] = await Promise.all([
+        isSupabaseConfigured()
+          ? fetchProductsFromSupabase().catch((err) => {
+              console.warn('Direct Supabase products fetch failed, checking backend API:', err);
+              return null;
+            })
+          : Promise.resolve(null),
         fetchStorefrontFromFirestore().catch(() => null),
-        api.getProducts().catch(() => null),
+        api.getProductsWithSource().catch(() => null),
         api.getSettings().catch(() => null),
         api.getCategories().catch(() => null),
         api.getServices().catch(() => null),
@@ -382,10 +400,21 @@ export default function App() {
       ]);
 
       const hasCloudStore = Boolean(fsData?.settings);
+      const hasBackendSupabase = apiProdsRes?.source === 'supabase';
+      const hasDirectSupabase = supabaseClientProds !== null;
+
+      // Always keep live uncached Supabase products as single source of truth when configured
+      if (hasDirectSupabase) {
+        setProducts(supabaseClientProds);
+      } else if (hasBackendSupabase && apiProdsRes) {
+        setProducts(apiProdsRes.products);
+      }
 
       if (hasCloudStore && fsData) {
         if (fsData.settings) setSettings(fsData.settings);
-        setProducts(fsData.products);
+        if (!hasDirectSupabase && !hasBackendSupabase) {
+          setProducts(fsData.products);
+        }
         if (fsData.categories.length > 0) setCategories(fsData.categories);
         else if (catsData) setCategories(catsData);
         if (fsData.services.length > 0) setServices(fsData.services);
@@ -393,8 +422,10 @@ export default function App() {
         setBanners(fsData.banners);
         setHasLoadedServerData(true);
       } else {
-        if (fsData && fsData.products.length > 0) setProducts(fsData.products);
-        else if (prodsData) setProducts(prodsData);
+        if (!hasDirectSupabase && !hasBackendSupabase) {
+          if (fsData && fsData.products.length > 0) setProducts(fsData.products);
+          else if (apiProdsRes) setProducts(apiProdsRes.products);
+        }
 
         if (fsData?.settings) setSettings(fsData.settings);
         else if (settingsData) setSettings(settingsData);

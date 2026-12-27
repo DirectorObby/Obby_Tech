@@ -216,51 +216,100 @@ export const api = {
   },
 
   // Products
-  getProducts: async (category?: string, search?: string): Promise<Product[]> => {
+  getProductsWithSource: async (
+    category?: string,
+    search?: string
+  ): Promise<{ products: Product[]; source: string }> => {
     const params = new URLSearchParams();
     if (category && category !== 'All') params.append('category', category);
     if (search) params.append('search', search);
+    params.append('_ts', String(Date.now()));
 
-    const res = await fetch(`/api/products?${params.toString()}`);
-    if (!res.ok) throw new Error('Failed to fetch products');
-    return res.json();
+    const res = await fetch(`/api/products?${params.toString()}`, {
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+      },
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const err: any = new Error(data?.error || 'Failed to fetch products');
+      if (data?.code) err.code = data.code;
+      throw err;
+    }
+    return {
+      products: Array.isArray(data) ? data : [],
+      source: res.headers.get('X-Data-Source') || 'local',
+    };
+  },
+
+  getProducts: async (category?: string, search?: string): Promise<Product[]> => {
+    const { products } = await api.getProductsWithSource(category, search);
+    return products;
   },
 
   getProductById: async (id: string): Promise<Product> => {
-    const res = await fetch(`/api/products/${id}`);
-    if (!res.ok) throw new Error('Failed to fetch product details');
-    return res.json();
+    const res = await fetch(`/api/products/${encodeURIComponent(id)}?_ts=${Date.now()}`, {
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+      },
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const err: any = new Error(data?.error || 'Failed to fetch product details');
+      if (data?.code) err.code = data.code;
+      throw err;
+    }
+    return data;
   },
 
   createProduct: async (productData: Partial<Product>): Promise<Product> => {
     const res = await fetch('/api/products', {
       method: 'POST',
+      cache: 'no-store',
       headers: getAuthHeaders(),
       body: JSON.stringify(productData),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to create product');
+    if (!res.ok) {
+      const err: any = new Error(data?.error || 'Failed to create product');
+      if (data?.code) err.code = data.code;
+      throw err;
+    }
     return data;
   },
 
   updateProduct: async (id: string, productData: Partial<Product>): Promise<Product> => {
-    const res = await fetch(`/api/products/${id}`, {
+    const res = await fetch(`/api/products/${encodeURIComponent(id)}`, {
       method: 'PUT',
+      cache: 'no-store',
       headers: getAuthHeaders(),
       body: JSON.stringify(productData),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to update product');
+    if (!res.ok) {
+      const err: any = new Error(data?.error || 'Failed to update product');
+      if (data?.code) err.code = data.code;
+      throw err;
+    }
     return data;
   },
 
   deleteProduct: async (id: string): Promise<{ success: boolean }> => {
-    const res = await fetch(`/api/products/${id}`, {
+    const res = await fetch(`/api/products/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      cache: 'no-store',
       headers: getAuthHeaders(),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to delete product');
+    if (!res.ok) {
+      const err: any = new Error(data?.error || 'Failed to delete product');
+      if (data?.code) err.code = data.code;
+      throw err;
+    }
     return data;
   },
 

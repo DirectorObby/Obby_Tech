@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -26,6 +27,22 @@ import {
   ServiceItem,
 } from './src/types';
 import firebaseConfig from './firebase-applet-config.json';
+import {
+  deleteSupabaseProduct,
+  getSupabaseProductById,
+  insertSupabaseProduct,
+  isSupabaseServerConfigured,
+  listSupabaseProducts,
+  SupabaseRlsError,
+  updateSupabaseProduct,
+} from './src/lib/supabaseServer';
+
+function setNoCacheHeaders(res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+}
 
 const PORT = 3000;
 const DB_PATH = path.join(process.cwd(), 'db.json');
@@ -643,9 +660,24 @@ async function startServer() {
 
   // --- PUBLIC STOREFRONT DATA ---
 
-  app.get('/api/products', (req, res) => {
+  app.get('/api/products', async (req, res) => {
+    setNoCacheHeaders(res);
     const category = req.query.category as string | undefined;
     const search = req.query.search as string | undefined;
+
+    if (isSupabaseServerConfigured()) {
+      try {
+        const products = await listSupabaseProducts(category, search);
+        res.setHeader('X-Data-Source', 'supabase');
+        return res.json(products);
+      } catch (err: any) {
+        if (err instanceof SupabaseRlsError) {
+          return res.status(403).json({ error: err.message, code: err.code });
+        }
+        console.error('Supabase GET /api/products error:', err);
+        return res.status(502).json({ error: 'Unable to load products from Supabase.' });
+      }
+    }
 
     let results = db.products;
 
@@ -664,14 +696,34 @@ async function startServer() {
       );
     }
 
+    res.setHeader('X-Data-Source', 'local');
     res.json(results);
   });
 
-  app.get('/api/products/:id', (req, res) => {
+  app.get('/api/products/:id', async (req, res) => {
+    setNoCacheHeaders(res);
+    if (isSupabaseServerConfigured()) {
+      try {
+        const product = await getSupabaseProductById(req.params.id);
+        res.setHeader('X-Data-Source', 'supabase');
+        if (!product) {
+          return res.status(404).json({ error: 'Product not found' });
+        }
+        return res.json(product);
+      } catch (err: any) {
+        if (err instanceof SupabaseRlsError) {
+          return res.status(403).json({ error: err.message, code: err.code });
+        }
+        console.error('Supabase GET /api/products/:id error:', err);
+        return res.status(502).json({ error: 'Unable to load product from Supabase.' });
+      }
+    }
+
     const product = db.products.find((p) => p.id === req.params.id);
     if (!product) {
       return res.status(404).json({ error: 'Product not found' });
     }
+    res.setHeader('X-Data-Source', 'local');
     res.json(product);
   });
 
@@ -805,26 +857,57 @@ async function startServer() {
 
   // --- ADMIN CATALOG, BANNERS, CATEGORIES, AI INSTRUCTIONS & SETTINGS ---
 
-  app.post('/api/products', requireAdmin, requireAdminPasswordUpdated, (req, res) => {
-    const { name, category, price, description, specifications, stock, condition, images, primaryImage, location } = req.body;
+  app.post('/api/products', requireAdmin, requireAdminPasswordUpdated, async (req, res) => {
+    setNoCacheHeaders(res);
+    const { name, category, price, description, specifications, stock, condition, images, primaryImage, image_url, location } = req.body;
 
-    if (!name || !category || price === undefined) {
-      return res.status(400).json({ error: 'Name, category, and price are required' });
+    const cleanName = name !== undefined ? String(name).trim() : '';
+    const numericPrice = Number(price);
+    if (!cleanName || price === undefined || price === '' || !Number.isFinite(numericPrice) || numericPrice < 0) {
+      return res.status(400).json({ error: 'Valid product name and price are required.' });
     }
 
     const reqDedupe = new Map<string, string>();
     const sanitizedImages = (Array.isArray(images) ? images : [])
       .filter((img: string) => isSafeImageOrUrl(img))
       .map((img: string) => persistDataUrlToUploads(img, 'prod', reqDedupe));
-    const safePrimary = isSafeImageOrUrl(primaryImage)
-      ? persistDataUrlToUploads(primaryImage, 'prod', reqDedupe)
-      : '';
+    const rawPrimary = primaryImage || image_url || '';
+    const safePrimary =
+      rawPrimary && isSafeImageOrUrl(String(rawPrimary))
+        ? persistDataUrlToUploads(String(rawPrimary).trim(), 'prod', reqDedupe)
+        : '';
+    const resolvedImageUrl =
+      safePrimary ||
+      sanitizedImages[0] ||
+      'https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?w=800';
+
+    if (isSupabaseServerConfigured()) {
+      try {
+        const created = await insertSupabaseProduct({
+          name: cleanName,
+          price: numericPrice,
+          image_url: resolvedImageUrl,
+        });
+        res.setHeader('X-Data-Source', 'supabase');
+        return res.status(201).json(created);
+      } catch (err: any) {
+        if (err instanceof SupabaseRlsError) {
+          return res.status(403).json({ error: err.message, code: err.code });
+        }
+        console.error('Supabase POST /api/products error:', err);
+        return res.status(502).json({ error: err?.message || 'Unable to save product to Supabase.' });
+      }
+    }
+
+    if (!category) {
+      return res.status(400).json({ error: 'Name, category, and price are required' });
+    }
 
     const newProduct: Product = {
       id: `apx-${Date.now()}`,
-      name: String(name).trim(),
+      name: cleanName,
       category,
-      price: Number(price),
+      price: numericPrice,
       description: String(description || ''),
       specifications: Array.isArray(specifications)
         ? specifications.map((s: any) => String(s).trim()).filter(Boolean)
@@ -834,14 +917,8 @@ async function startServer() {
       stock: Number(stock || 0),
       availability: Number(stock || 0) > 0 ? 'IN_STOCK' : 'OUT_OF_STOCK',
       condition: condition || 'Brand New',
-      images:
-        sanitizedImages.length > 0
-          ? sanitizedImages
-          : ['https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?w=800'],
-      primaryImage:
-        safePrimary ||
-        sanitizedImages[0] ||
-        'https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?w=800',
+      images: sanitizedImages.length > 0 ? sanitizedImages : [resolvedImageUrl],
+      primaryImage: resolvedImageUrl,
       location: String(location || 'Dodoma'),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -849,17 +926,63 @@ async function startServer() {
 
     db.products.unshift(newProduct);
     saveDatabase();
+    res.setHeader('X-Data-Source', 'local');
     res.status(201).json(newProduct);
   });
 
-  app.put('/api/products/:id', requireAdmin, requireAdminPasswordUpdated, (req, res) => {
+  app.put('/api/products/:id', requireAdmin, requireAdminPasswordUpdated, async (req, res) => {
+    setNoCacheHeaders(res);
+    const reqDedupe = new Map<string, string>();
+
+    if (isSupabaseServerConfigured()) {
+      const patch: { name?: string; price?: number; image_url?: string } = {};
+      if (req.body.name !== undefined) {
+        const cleanName = String(req.body.name).trim();
+        if (!cleanName) return res.status(400).json({ error: 'Product name cannot be empty.' });
+        patch.name = cleanName;
+      }
+      if (req.body.price !== undefined) {
+        const numericPrice = Number(req.body.price);
+        if (!Number.isFinite(numericPrice) || numericPrice < 0) {
+          return res.status(400).json({ error: 'Product price must be a valid non-negative number.' });
+        }
+        patch.price = numericPrice;
+      }
+      const rawImg = req.body.primaryImage ?? req.body.image_url;
+      if (rawImg !== undefined) {
+        const trimmedImg = String(rawImg).trim();
+        if (trimmedImg && !isSafeImageOrUrl(trimmedImg)) {
+          return res.status(400).json({ error: 'Invalid product image URL.' });
+        }
+        if (trimmedImg) {
+          patch.image_url = persistDataUrlToUploads(trimmedImg, 'prod', reqDedupe);
+        }
+      } else if (Array.isArray(req.body.images) && req.body.images[0] && isSafeImageOrUrl(req.body.images[0])) {
+        patch.image_url = persistDataUrlToUploads(String(req.body.images[0]).trim(), 'prod', reqDedupe);
+      }
+
+      try {
+        const updated = await updateSupabaseProduct(req.params.id, patch);
+        res.setHeader('X-Data-Source', 'supabase');
+        if (!updated) {
+          return res.status(404).json({ error: 'Product not found' });
+        }
+        return res.json(updated);
+      } catch (err: any) {
+        if (err instanceof SupabaseRlsError) {
+          return res.status(403).json({ error: err.message, code: err.code });
+        }
+        console.error('Supabase PUT /api/products/:id error:', err);
+        return res.status(502).json({ error: err?.message || 'Unable to update product in Supabase.' });
+      }
+    }
+
     const index = db.products.findIndex((p) => p.id === req.params.id);
     if (index === -1) {
       return res.status(404).json({ error: 'Product not found' });
     }
 
     const existing = db.products[index];
-    const reqDedupe = new Map<string, string>();
     const updatedStock = req.body.stock !== undefined ? Number(req.body.stock) : existing.stock;
     const incomingImages = Array.isArray(req.body.images)
       ? req.body.images
@@ -891,16 +1014,36 @@ async function startServer() {
 
     db.products[index] = updatedProduct;
     saveDatabase();
+    res.setHeader('X-Data-Source', 'local');
     res.json(updatedProduct);
   });
 
-  app.delete('/api/products/:id', requireAdmin, requireAdminPasswordUpdated, (req, res) => {
+  app.delete('/api/products/:id', requireAdmin, requireAdminPasswordUpdated, async (req, res) => {
+    setNoCacheHeaders(res);
+    if (isSupabaseServerConfigured()) {
+      try {
+        const deleted = await deleteSupabaseProduct(req.params.id);
+        res.setHeader('X-Data-Source', 'supabase');
+        if (!deleted) {
+          return res.status(404).json({ error: 'Product not found' });
+        }
+        return res.json({ success: true, message: 'Product deleted successfully' });
+      } catch (err: any) {
+        if (err instanceof SupabaseRlsError) {
+          return res.status(403).json({ error: err.message, code: err.code });
+        }
+        console.error('Supabase DELETE /api/products/:id error:', err);
+        return res.status(502).json({ error: err?.message || 'Unable to delete product in Supabase.' });
+      }
+    }
+
     const initialLength = db.products.length;
     db.products = db.products.filter((p) => p.id !== req.params.id);
     if (db.products.length === initialLength) {
       return res.status(404).json({ error: 'Product not found' });
     }
     saveDatabase();
+    res.setHeader('X-Data-Source', 'local');
     res.json({ success: true, message: 'Product deleted successfully' });
   });
 
@@ -1654,7 +1797,7 @@ async function startServer() {
     res.json(sortNewestFirst(customerOrders));
   });
 
-  app.post('/api/orders', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/orders', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const { customerName, phone, region, street, items, paymentMethod, paymentNumber } = req.body;
 
@@ -1668,9 +1811,18 @@ async function startServer() {
       orderId = `APX${orderNum}`;
     } while (db.orders.some((o) => o.id === orderId));
 
+    let catalogProducts: Product[] = db.products;
+    if (isSupabaseServerConfigured()) {
+      try {
+        catalogProducts = await listSupabaseProducts();
+      } catch (err) {
+        console.warn('Supabase catalog lookup failed during order creation:', err);
+      }
+    }
+
     let subtotal = 0;
     const processedItems = items.map((item: any) => {
-      const catalogProd = db.products.find((p) => p.id === item.productId);
+      const catalogProd = catalogProducts.find((p) => p.id === String(item.productId));
       const unitPrice = catalogProd ? catalogProd.price : Number(item.price || 0);
       const qty = Math.max(1, Number(item.quantity || 1));
       subtotal += unitPrice * qty;
@@ -2100,7 +2252,16 @@ async function startServer() {
       const authCtx = getSessionFromRequest(req);
       const authUser = authCtx?.user;
 
-      const availableProducts = db.products.map((p) => ({
+      let aiCatalogProducts: Product[] = db.products;
+      if (isSupabaseServerConfigured()) {
+        try {
+          aiCatalogProducts = await listSupabaseProducts();
+        } catch {
+          // fallback to in-memory snapshot if Supabase read temporarily unavailable
+        }
+      }
+
+      const availableProducts = aiCatalogProducts.map((p) => ({
         name: p.name,
         category: p.category,
         price: `TSh ${p.price.toLocaleString()}`,

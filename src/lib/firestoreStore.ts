@@ -75,6 +75,17 @@ export const isFirebaseAdminVerified = (): boolean => {
 
 // --- PUBLIC STOREFRONT READS ---
 
+const isOfflineOrUnavailable = (err: unknown): boolean => {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('could not reach cloud firestore')
+  );
+};
+
 export async function fetchStorefrontFromFirestore(): Promise<{
   settings: AdminSettings | null;
   products: Product[];
@@ -82,22 +93,19 @@ export async function fetchStorefrontFromFirestore(): Promise<{
   services: ServiceItem[];
   banners: PromoBanner[];
 }> {
+  const handleReadErr = (err: unknown, op: OperationType, path: string) => {
+    if (isOfflineOrUnavailable(err)) {
+      return null;
+    }
+    handleFirestoreError(err, op, path);
+  };
+
   const [settingsSnap, prodSnap, catSnap, srvSnap, bannerSnap] = await Promise.all([
-    getDoc(doc(db, 'settings', 'store')).catch((err) => {
-      handleFirestoreError(err, OperationType.GET, 'settings/store');
-    }),
-    getDocs(collection(db, 'products')).catch((err) => {
-      handleFirestoreError(err, OperationType.LIST, 'products');
-    }),
-    getDocs(collection(db, 'categories')).catch((err) => {
-      handleFirestoreError(err, OperationType.LIST, 'categories');
-    }),
-    getDocs(collection(db, 'services')).catch((err) => {
-      handleFirestoreError(err, OperationType.LIST, 'services');
-    }),
-    getDocs(collection(db, 'banners')).catch((err) => {
-      handleFirestoreError(err, OperationType.LIST, 'banners');
-    }),
+    getDoc(doc(db, 'settings', 'store')).catch((err) => handleReadErr(err, OperationType.GET, 'settings/store')),
+    getDocs(collection(db, 'products')).catch((err) => handleReadErr(err, OperationType.LIST, 'products')),
+    getDocs(collection(db, 'categories')).catch((err) => handleReadErr(err, OperationType.LIST, 'categories')),
+    getDocs(collection(db, 'services')).catch((err) => handleReadErr(err, OperationType.LIST, 'services')),
+    getDocs(collection(db, 'banners')).catch((err) => handleReadErr(err, OperationType.LIST, 'banners')),
   ]);
 
   let settings: AdminSettings | null = null;

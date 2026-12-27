@@ -76,6 +76,7 @@ import { renderCategoryLucideIcon } from './RecommendedCategories';
 import { renderServiceIcon } from './ServicesSection';
 import { ObbyTechLogoEmblem, ObbyTechWordmark } from './ObbyTechBrand';
 import { uploadImageFile } from '../utils/imageUpload';
+import { isSupabaseConfigured } from '../lib/supabaseClient';
 
 type AdminTab =
   | 'home'
@@ -100,7 +101,7 @@ interface AdminDashboardProps {
   initialAdminUnlocked?: boolean;
   onAdminUnlocked?: (mustChangePassword: boolean) => void;
   onPasswordUpdated?: () => void;
-  onRefreshData: () => void;
+  onRefreshData: () => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -377,6 +378,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [specsText, setSpecsText] = useState('');
   const [primaryImgIdx, setPrimaryImgIdx] = useState(0);
   const [productToDelete, setProductToDelete] = useState<Product | null>(null);
+  const [productFormError, setProductFormError] = useState('');
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
 
   // --- ORDER STATE ---
   const [orderToDelete, setOrderToDelete] = useState<Order | null>(null);
@@ -526,8 +529,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingProduct?.name || !editingProduct?.category || editingProduct?.price === undefined) {
-      showToast('Please fill product name, category, and price', 'error');
+    setProductFormError('');
+    if (!editingProduct?.name?.trim() || editingProduct?.price === undefined || Number.isNaN(Number(editingProduct.price))) {
+      showToast('Please fill product name and valid price', 'error');
+      setProductFormError('Tafadhali jaza jina la bidhaa na bei sahihi.');
       return;
     }
 
@@ -542,13 +547,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     const payload = {
       ...editingProduct,
+      name: editingProduct.name.trim(),
+      category: editingProduct.category || 'Phones',
       specifications: parsedSpecs,
       images: finalImages,
       primaryImage: finalImages[primaryImgIdx] || finalImages[0],
+      image_url: finalImages[primaryImgIdx] || finalImages[0],
       stock: Number(editingProduct.stock || 0),
       price: Number(editingProduct.price || 0),
     };
 
+    setIsSavingProduct(true);
     try {
       let savedProduct: Product;
       if (editingProduct.id) {
@@ -558,28 +567,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         savedProduct = await api.createProduct(payload);
         showToast('New product added successfully!');
       }
-      await upsertProductInFirestore(savedProduct);
+
+      // Only mirror to Firestore when Supabase is not the active product source
+      const prodMeta = await api.getProductsWithSource().catch(() => null);
+      const usingSupabase = isSupabaseConfigured() || prodMeta?.source === 'supabase';
+      if (!usingSupabase) {
+        await upsertProductInFirestore(savedProduct).catch(() => {});
+      }
+
       setEditingProduct(null);
       setProductImages([]);
       setSpecsText('');
-      onRefreshData();
-      loadAdminData();
+      setProductFormError('');
+      await onRefreshData();
+      await loadAdminData();
     } catch (err: any) {
-      showToast(err.message || 'Failed to save product', 'error');
+      const msg = err?.message || 'Failed to save product';
+      setProductFormError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsSavingProduct(false);
     }
   };
 
   const handleConfirmDeleteProduct = async () => {
     if (!productToDelete) return;
+    setProductFormError('');
     try {
       await api.deleteProduct(productToDelete.id);
-      await deleteProductInFirestore(productToDelete.id);
+      const prodMeta = await api.getProductsWithSource().catch(() => null);
+      const usingSupabase = isSupabaseConfigured() || prodMeta?.source === 'supabase';
+      if (!usingSupabase) {
+        await deleteProductInFirestore(productToDelete.id).catch(() => {});
+      }
       setProductToDelete(null);
       showToast('Product deleted.');
-      onRefreshData();
-      syncAdminVaultFromServer();
+      await onRefreshData();
+      await loadAdminData();
+      if (!usingSupabase) {
+        syncAdminVaultFromServer();
+      }
     } catch (err: any) {
-      showToast(err.message || 'Failed to delete product', 'error');
+      const msg = err?.message || 'Failed to delete product';
+      setProductFormError(msg);
+      showToast(msg, 'error');
     }
   };
 
@@ -1587,6 +1618,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
 
+              {productFormError && (
+                <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-medium p-3 rounded-xl flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="flex-1">{productFormError}</div>
+                  <button
+                    type="button"
+                    onClick={() => setProductFormError('')}
+                    className="text-red-500 hover:text-red-800 cursor-pointer"
+                    aria-label="Dismiss error"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {editingProduct && (
                 <div className="bg-white p-4 rounded-xl border-2 border-[#00B553] shadow-md space-y-3">
                   <div className="flex justify-between items-center border-b pb-2">
@@ -1595,7 +1641,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </h3>
                     <button
                       type="button"
-                      onClick={() => setEditingProduct(null)}
+                      onClick={() => {
+                        setEditingProduct(null);
+                        setProductFormError('');
+                      }}
                       className="text-gray-400 hover:text-gray-700 cursor-pointer"
                     >
                       <X className="w-4 h-4" />
@@ -1771,9 +1820,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                     <button
                       type="submit"
-                      className="w-full bg-[#00B553] text-white py-2.5 rounded-lg font-bold hover:bg-[#009b47] cursor-pointer"
+                      disabled={isSavingProduct}
+                      className="w-full bg-[#00B553] text-white py-2.5 rounded-lg font-bold hover:bg-[#009b47] cursor-pointer disabled:opacity-60"
                     >
-                      SAVE PRODUCT
+                      {isSavingProduct ? 'SAVING...' : 'SAVE PRODUCT'}
                     </button>
                   </form>
                 </div>
